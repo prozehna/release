@@ -7,6 +7,10 @@ base_images:
     name: "4.22"
     namespace: ocp
     tag: vertical-pod-autoscaler-operator-bundle
+  previous-vpa-operand:
+    name: "4.22"
+    namespace: ocp
+    tag: vertical-pod-autoscaler
   previous-vpa-operator:
     name: "4.22"
     namespace: ocp
@@ -179,41 +183,88 @@ tests:
     - as: install
       cli: latest
       commands: |
+        set -euo pipefail
         export VPA_NS=openshift-vertical-pod-autoscaler
+        record() { echo "$1=$2" | tee -a "${ARTIFACT_DIR}/upgrade-images.txt"; }
+        record CLUSTER_VERSION "$(oc get clusterversion version -o jsonpath='{.status.desired.version}')"
+        record CLUSTER_PAYLOAD "$(oc get clusterversion version -o jsonpath='{.status.desired.image}')"
+        record PREVIOUS_BUNDLE "$PREVIOUS_BUNDLE"
+        record PREVIOUS_OPERATOR "$PREVIOUS_OPERATOR"
+        record PREVIOUS_OPERAND "$PREVIOUS_OPERAND"
         oc create ns $VPA_NS
 
         # Deploy the bundle which will fail to come up due to it pointing to the operator image via a tag that is only
         # available to the presubmit job it is created within. This pipeline image is removed shortly after said job
         # completes, so the csv needs to be patched to point the equivalent image that has been promoted.
-        operator-sdk run bundle --timeout=10m -n $VPA_NS --security-context-config restricted "$PREVIOUS_BUNDLE" || true
-        export OLD_CSV_NAME=$(oc get csv -n $VPA_NS -o jsonpath='{.items[0].metadata.name}')
+        install_rc=0
+        operator-sdk run bundle --timeout=10m -n $VPA_NS --security-context-config restricted "$PREVIOUS_BUNDLE" || install_rc=$?
+        echo "operator-sdk run bundle exit code: $install_rc (expected to be non-zero, repaired below)"
+        # Ignore CSVs that OLM copies in from operators installed for all namespaces.
+        OLD_CSV_NAME=$(oc get csv -n $VPA_NS -l '!olm.copiedFrom' -o jsonpath='{.items[0].metadata.name}')
+        if [ -z "$OLD_CSV_NAME" ]; then
+          echo "ERROR: installing $PREVIOUS_BUNDLE did not create a CSV"
+          exit 1
+        fi
 
-        oc patch csv -n $VPA_NS $OLD_CSV_NAME --type='json' -p="[{\"op\": \"replace\", \"path\": \"/spec/install/spec/deployments/0/spec/template/spec/containers/0/image\", \"value\": \"$PREVIOUS_OPERATOR\"}]"
+        # The operand image (VPA_OPERAND_IMAGE) has the same problem. The "test" op makes the patch fail if env[0] is
+        # not VPA_OPERAND_IMAGE, instead of overwriting another variable.
+        C=/spec/install/spec/deployments/0/spec/template/spec/containers/0
+        oc patch csv -n $VPA_NS $OLD_CSV_NAME --type='json' -p="[{\"op\": \"replace\", \"path\": \"$C/image\", \"value\": \"$PREVIOUS_OPERATOR\"}, {\"op\": \"test\", \"path\": \"$C/env/0/name\", \"value\": \"VPA_OPERAND_IMAGE\"}, {\"op\": \"replace\", \"path\": \"$C/env/0/value\", \"value\": \"$PREVIOUS_OPERAND\"}]"
         sleep 10
 
         # Delete the deployment which will then be recreated by the subscription controller with the correct image.
-        oc delete deployment -n $VPA_NS vertical-pod-autoscaler-operator
+        oc delete deployment -n $VPA_NS vertical-pod-autoscaler-operator --ignore-not-found
 
+        # Verify the repaired installation instead of trusting the suppressed install error.
         oc wait --timeout=10m --for=create -n $VPA_NS deployment vertical-pod-autoscaler-operator
+        oc wait --timeout=10m --for=jsonpath='{.status.phase}'=Succeeded -n $VPA_NS csv/$OLD_CSV_NAME
         oc wait --timeout=10m --for condition=Available -n $VPA_NS deployment vertical-pod-autoscaler-operator
+        RUNNING_IMAGE=$(oc get deployment -n $VPA_NS vertical-pod-autoscaler-operator -o jsonpath='{.spec.template.spec.containers[0].image}')
+        if [ "$RUNNING_IMAGE" != "$PREVIOUS_OPERATOR" ]; then
+          echo "ERROR: operator runs $RUNNING_IMAGE, expected $PREVIOUS_OPERATOR"
+          exit 1
+        fi
+        record PREVIOUS_CSV "$OLD_CSV_NAME"
+        record PREVIOUS_RUNNING_OPERATOR "$RUNNING_IMAGE"
       dependencies:
       - env: PREVIOUS_BUNDLE
         name: previous-bundle
+      - env: PREVIOUS_OPERAND
+        name: previous-vpa-operand
       - env: PREVIOUS_OPERATOR
         name: previous-vpa-operator
       from: operator-sdk
       resources:
         requests:
           cpu: 100m
+    - as: pre-upgrade
+      cli: latest
+      commands: make e2e-upgrade-pre
+      from: src
+      resources:
+        requests:
+          cpu: 100m
     - as: upgrade
       cli: latest
       commands: |
+        set -euo pipefail
         export VPA_NS=openshift-vertical-pod-autoscaler
+        echo "OO_BUNDLE=$OO_BUNDLE" | tee -a "${ARTIFACT_DIR}/upgrade-images.txt"
         operator-sdk run bundle-upgrade --timeout 10m -n $VPA_NS --security-context-config restricted "$OO_BUNDLE"
       dependencies:
       - env: OO_BUNDLE
         name: vertical-pod-autoscaler-operator-bundle
       from: operator-sdk
+      resources:
+        requests:
+          cpu: 100m
+    - as: post-upgrade
+      cli: latest
+      commands: make e2e-upgrade-post
+      dependencies:
+      - env: VPA_UPGRADE_EXPECTED_OPERATOR_IMAGE
+        name: vertical-pod-autoscaler-operator
+      from: src
       resources:
         requests:
           cpu: 100m
